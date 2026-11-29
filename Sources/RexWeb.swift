@@ -213,9 +213,17 @@ func log(_ s: String) {
 enum Rex {
   static let queue = DispatchQueue(label: "rexweb.rex", attributes: .concurrent)
 
+  /// Environment for `rex` subprocesses without pane-scoped Rex variables (`REX_BLOCK`, `REX_SESSION`,
+  /// `REX_WINDOW`, `REX_PANE`) inherited when RexWeb is launched from a Rex pane, so server-wide
+  /// `rex do` calls do not fail with an ambiguous block target once that originating session closes.
+  static let cleanEnv: [String: String] = ProcessInfo.processInfo.environment.filter {
+    !["REX_BLOCK", "REX_SESSION", "REX_WINDOW", "REX_PANE"].contains($0.key)
+  }
+
   /// A rex process for `args`, sent to `host` (a server address) or, when nil, to the local server.
   static func process(_ args: [String], host: String? = nil) -> Process {
     let p = Process()
+    p.environment = host == nil ? cleanEnv : cleanEnv.filter { $0.key != "REX_SERVER" }
     let full = (host.map { ["-S", $0] } ?? []) + args
     if config.rexBin.contains("/") {
       p.executableURL = URL(fileURLWithPath: config.rexBin)
@@ -1857,6 +1865,7 @@ final class App: NSObject, NSApplicationDelegate {
     try? String(Date().timeIntervalSince1970).write(to: stamp, atomically: true, encoding: .utf8)
     let bundle = Bundle.main.bundlePath
     let p = Process()
+    p.environment = Rex.cleanEnv
     p.executableURL = URL(fileURLWithPath: "/bin/sh")
     p.arguments = ["-c", "sleep 0.4; /usr/bin/open -g \"$1\"", "_", bundle]
     p.standardOutput = FileHandle.nullDevice
