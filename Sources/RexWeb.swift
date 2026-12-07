@@ -152,7 +152,7 @@ enum RexChrome {
       i.floatTop = 38
       let collapsed = (value("sidebarCollapsed") as? NSNumber)?.boolValue ?? false
       if !collapsed {
-        let w = (value("sidebarWidth") as? NSNumber)?.doubleValue ?? 0
+        let w = (value("sidebarWidth") as? NSNumber)?.doubleValue ?? 240
         if value("sidebarPosition") as? String == "right" { i.right = w; i.floatRight = w } else { i.left = w; i.floatLeft = w; i.floatTop = 0 }
       }
     }
