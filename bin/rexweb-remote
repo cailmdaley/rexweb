@@ -37,6 +37,12 @@ rex() {
   "$rexbin" "$@"
 }
 
+# The session BLOCK is in: REX_SESSION where Rex sets it (1.0.0), else asked of rex (1.0.1 and later).
+session_of() {
+  if [ -n "${REX_SESSION:-}" ]; then echo "$REX_SESSION"; return; fi
+  rex block inspect "$1" --json | sed -n 's/^ *"session_id": *"\([^"]*\)".*/\1/p' | head -n 1
+}
+
 # The placeholder: show URL as a terminal hyperlink, and take each line written
 # to the pane (RexWeb writes the page's address when it changes) as the new URL.
 hold() {
@@ -77,14 +83,16 @@ case "$cmd" in
     [ -n "$anchor" ] || die "no pane to split beside: run this in a Rex pane, or pass -b BLOCK"
     self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
     set -- split -b "$anchor" --split="$split" --focus="$focus" --shell=none --label rexweb
-    [ -n "${REX_SESSION:-}" ] && set -- "$@" -s "$REX_SESSION"
+    session="$(session_of "$anchor")"
+    [ -n "$session" ] && set -- "$@" -s "$session"
     [ -n "$ratio" ] && set -- "$@" --ratio "$ratio"
     # A busy login node can take longer than rex's 10 s default to start a pane.
     rex --timeout 60s "$@" -- "$self" hold "$url"
     ;;
   close)
     [ $# -ge 1 ] || die "close needs a BLOCK"
-    rex block close ${REX_SESSION:+-s "$REX_SESSION"} "$1" >/dev/null
+    session="$(session_of "$1")"
+    rex block close ${session:+-s "$session"} "$1" >/dev/null
     echo "$1"
     ;;
   hold) hold "${1:-}" ;;

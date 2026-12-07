@@ -94,7 +94,7 @@ Options:
       --split DIRECTION  place the pane in DIRECTION from the anchor (right, left, above, or below) (default right)
       --ratio PCT        give the new pane PCT percent of the split (default 50)
   -b, --block BLOCK      split beside BLOCK (defaults to REX_BLOCK, then the focused pane)
-  -s, --session SESSION  open in SESSION (defaults to REX_SESSION)
+  -s, --session SESSION  open in SESSION (defaults to REX_SESSION, then the anchor pane's session)
       --tab              open the pane in a new tab instead of a split
       --focus=BOOL       focus the new pane (default true)
       --no-wait          print the ID without waiting for the page to load
@@ -473,6 +473,8 @@ case "$cmd" in
     case "$split" in right|left|above|below) ;; *) die "invalid --split \"$split\": use right, left, above, or below" ;; esac
     case "$focus" in true|false) ;; *) die "invalid --focus \"$focus\": use true or false" ;; esac
     if [ -n "$ratio" ]; then case "$ratio" in *[!0-9]*) die "invalid --ratio \"$ratio\": use a percent from 1 to 99" ;; esac; fi
+    # Rex 1.0.1 and later no longer set REX_SESSION in panes; take the anchor's session.
+    [ -n "$session" ] || [ -z "$anchor" ] || session="$(rex block inspect "$anchor" --json | jq -r '.session_id // empty')"
     pb="$(pane_bin)"
     opts=(--shell=none --label browser --json --focus="$focus")
     [ -n "$session" ] && opts+=(-s "$session")

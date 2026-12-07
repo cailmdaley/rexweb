@@ -9,11 +9,23 @@ rwdir="${REXWEB_DIR:-$HOME/.rexweb}"
 cfg="$rwdir/config.json"
 port="${REXWEB_PORT:-$(jq -r '.port // 18802' "$cfg" 2>/dev/null || echo 18802)}"
 id="${REX_BLOCK:?rexweb-pane must run inside a Rex pane}"
-session="${REX_SESSION:?rexweb-pane must run inside a Rex pane}"
+session="${REX_SESSION:-}"
 focus="${REXWEB_FOCUS:-false}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 command -v jq >/dev/null 2>&1 || { printf '  rexweb needs jq. Install it with: brew install jq\n'; sleep 3600; exit 1; }
+
+# Rex 1.0.1 and later no longer set REX_SESSION in panes; ask Rex which session this pane is in.
+if [ -z "$session" ]; then
+  rex_bin="${REX_BIN_DIR:+$REX_BIN_DIR/}rex"
+  if ! session="$(
+    set -o pipefail
+    "$rex_bin" block inspect "$id" --json | jq -er '.session_id | select(type == "string" and length > 0)'
+  )"; then
+    printf 'rexweb-pane: could not resolve the Rex session for %s\n' "$id" >&2
+    exit 1
+  fi
+fi
 
 post() {
   curl -s -m "${3:-3}" -X POST "http://127.0.0.1:$port$1" -H 'content-type: application/json' \
