@@ -5,6 +5,7 @@
 --   {"unmark": BLOCK}                            a marked title lost its mark
 --   {"session": S, "view": VIEW, "gone": [...]}  a panel session's view, and its panels the view no longer has
 --   {"block": B, "size": SIZE}                   a panel's size, with each client's desired size
+--   {"alive": true}                              every 30 s, while the server answers
 -- RexWeb writes requests as JSON lines to the FIFO at rex.args.fifo, each an object with one key, and closes the FIFO
 -- when the watcher ends; the watcher ends when RexWeb closes it. `requests` below lists them: the panels RexWeb holds on
 -- this server, sent whenever they change, and the changes RexWeb makes to the server's sessions, each one call or two
@@ -205,10 +206,11 @@ local fifo = assert(rex.exec.start({ "cat", rex.args.fifo }, { detach = true, st
   buf = buf:match("[^\n]*$")
 end }))
 
--- Events cover what moves a pane; this resync covers what they may miss, and ends the watcher when its server or
--- RexWeb is gone.
+-- Events cover what moves a pane; this resync covers what they may miss, ends the watcher when its server or RexWeb
+-- is gone, and tells RexWeb the watcher isn't stuck in a call that never returns.
 rex.every(30, function()
   if not fifo:running() or not rex.call("session.list") then rex.stop(1) end
+  emit{ alive = true }
   for c in pairs(forget) do cli[c] = nil end
   forget, left = left, {}
   for s in pairs(panes) do touch(s) end

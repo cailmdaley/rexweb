@@ -918,6 +918,10 @@ final class Watcher {
   /// watcher's reader sees no end of file until RexWeb closes it, when that watcher ends.
   var fifo: FileHandle?
   var stopped = false
+  /// When the running watcher last wrote a line. It writes at least every 30 s; one silent for 75 s is stuck in a call
+  /// to a server that stopped answering, as a dropped tailnet connection can leave it, and is restarted.
+  var heard = Date()
+  var watchdog: Timer?
 
   static let script = Bundle.main.url(forResource: "watch", withExtension: "lua")!.path
 
@@ -936,7 +940,7 @@ final class Watcher {
     p.standardError = err
     var buf = Data()
     let host = host
-    out.fileHandleForReading.readabilityHandler = { h in
+    out.fileHandleForReading.readabilityHandler = { [weak self] h in
       let d = h.availableData
       if d.isEmpty { h.readabilityHandler = nil; return }
       buf.append(d)
@@ -945,7 +949,10 @@ final class Watcher {
         if let o = try? JSONSerialization.jsonObject(with: buf[buf.startIndex..<nl]) as? [String: Any] { lines.append(o) }
         buf = Data(buf[(nl + 1)...])
       }
-      DispatchQueue.main.async { lines.forEach { App.shared.tracker.apply($0, host: host) } }
+      DispatchQueue.main.async {
+        self?.heard = Date()
+        lines.forEach { App.shared.tracker.apply($0, host: host) }
+      }
     }
     err.fileHandleForReading.readabilityHandler = { h in
       let d = h.availableData
@@ -970,6 +977,13 @@ final class Watcher {
     do { try p.run() } catch { log("watcher failed: \(error)"); try? fifoHandle.close(); unlink(fifo); return }
     process = p
     self.fifo = fifoHandle
+    heard = Date()
+    watchdog?.invalidate()
+    watchdog = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self, weak p] _ in
+      guard let self, Date().timeIntervalSince(self.heard) > 75 else { return }
+      log("watcher\(host.map { " on \($0)" } ?? "") is silent; restarting it")
+      p?.terminate()
+    }
     sendPanels()
   }
 
@@ -987,6 +1001,7 @@ final class Watcher {
 
   func stop() {
     stopped = true
+    watchdog?.invalidate()
     process?.terminate()
   }
 }
