@@ -251,9 +251,11 @@ Restart RexWeb after you edit the file: `pkill -x RexWeb`.
 
 Rex draws its own panes. It cannot show a web page in one. A browser pane is a
 terminal pane that runs `rexweb-pane`. A borderless WebKit window from
-`RexWeb.app` lies over it. RexWeb reads the layout from Rex's API and follows
-it with `rex events`. It keeps each window directly above its Rex window. It
-hides the window when its pane is not on screen.
+`RexWeb.app` lies over it. For each Rex server, local or remote, RexWeb runs
+one long-lived Lua script, `lua/watch.lua`, over a single connection; it
+follows the server's events and reports each layout or pane-size change as it
+happens. RexWeb keeps each window directly above its Rex window. It hides the
+window when its pane is not on screen.
 
 RexWeb listens on 127.0.0.1 only. Every request needs the token in
 `~/.rexweb/token` (mode 600). RexWeb refuses requests from web pages.
