@@ -1,12 +1,14 @@
--- RexWeb's watcher: one per Rex server, run by RexWeb as `rex [-S HOST] do -e WATCH --all --args '{"fifo": PATH}'`.
+-- RexWeb's watcher: one per Rex server, run by RexWeb as `rex [-S HOST] do watch.lua --all --args '{"fifo": PATH}'`.
 -- It holds one connection to the server and writes a JSON line for each fact RexWeb needs:
 --   {"sync": {"marks": [...], "failed": [...]}}  every marked, labelled pane, once at start
 --   {"mark": {session, block, title, label}}     a labelled terminal's title became marked
 --   {"unmark": BLOCK}                            a marked title lost its mark
 --   {"session": S, "view": VIEW, "gone": [...]}  a panel session's view, and its panels the view no longer has
 --   {"block": B, "size": SIZE}                   a panel's size, with each client's desired size
--- RexWeb writes the panels it holds on this server, {session: [block, ...]}, as a line to the FIFO at rex.args.fifo
--- whenever they change, and closes the FIFO when the watcher ends; the watcher ends when RexWeb closes it.
+-- RexWeb writes requests as JSON lines to the FIFO at rex.args.fifo, each an object with one key, and closes the FIFO
+-- when the watcher ends; the watcher ends when RexWeb closes it. `requests` below lists them: the panels RexWeb holds on
+-- this server, sent whenever they change, and the changes RexWeb makes to the server's sessions, each one call or two
+-- on the open connection.
 
 local TERMINAL = "com.superlogical.terminal"
 local panes = {}    -- session -> {block = true}: RexWeb's panels
@@ -30,15 +32,16 @@ local function blocks(v, f)
   end
 end
 
--- The session's view, attaching on first use, which block methods need.
+-- Attach to the session, which block methods need, and return its view; or nil if already attached.
+local function attach(s)
+  if attached[s] then return end
+  local r = rex.call("session.attach", { session_id = s })
+  if r then attached[s] = true; cli[r.client_id] = true; return r.view end
+end
+
+-- The session's view.
 local function view(s)
-  local v
-  if attached[s] then
-    v = rex.call("session.view", { session_id = s })
-  else
-    local r = rex.call("session.attach", { session_id = s })
-    if r then attached[s] = true; cli[r.client_id] = true; v = r.view end
-  end
+  local v = attach(s) or (attached[s] and rex.call("session.view", { session_id = s }))
   if v then blocks(v, function(b) if b.creator_name == TERMINAL then labels[b.block_id] = b.label or "" end end) end
   return v
 end
@@ -146,20 +149,58 @@ rex.on("session_destroyed", function(_, ev)
   end
 end)
 
--- RexWeb's panels, a line at a time from the FIFO.
-local buf = ""
-local requests = assert(rex.exec.start({ "cat", rex.args.fifo }, { detach = true, stdout = function(d)
-  buf = buf .. d
-  for line in buf:gmatch("([^\n]*)\n") do
+local function method(r, name, args)
+  attach(r.session)
+  return rex.call("block.method", { session_id = r.session, block_id = r.block, method = name, args = args })
+end
+
+local requests = {
+  -- {session: [block, ...]}: the panels RexWeb holds on this server.
+  panels = function(all)
     local was = panes
     panes = {}
-    for s, bs in pairs(rex.json.decode(line) or {}) do
+    for s, bs in pairs(all) do
       panes[s] = {}
       for _, b in ipairs(bs) do
         panes[s][b] = true
         if not was[s] then touch(s) elseif not was[s][b] then touch(s, b) end
       end
     end
+  end,
+  zoom = function(r) rex.call("session.zoom_block", { session_id = r.session, block_id = r.block }) end,
+  close = function(r) rex.call("block.close", { session_id = r.session, block_id = r.block }) end,
+  label = function(r) rex.call("session.set_block_label", { session_id = r.session, block_id = r.block, label = r.label }) end,
+  -- Focus the block, then, with `direction`, its neighbour that way.
+  focus = function(r)
+    rex.call("session.focus_block", { session_id = r.session, block_id = r.block })
+    if r.direction then rex.call("session.focus_direction", { session_id = r.session, direction = r.direction }) end
+  end,
+  -- Ask each Mac Rex app attached to the session to perform `action`.
+  perform = function(r)
+    attach(r.session)
+    for _, c in ipairs((rex.call("session.list_clients", { session_id = r.session }) or {}).clients or {}) do
+      local i = c.info or {}
+      if i.kind == "app" and i.platform == "macos" then
+        rex.call("client.perform", { client_id = c.client_id, action = r.action })
+      end
+    end
+  end,
+  -- Type `url` as a line into a pane, only while its title is still marked: checked just before the write, so a pane
+  -- that has become a shell, as a Rex server restart leaves it, never gets a URL typed into it.
+  writeback = function(r)
+    local t = (method(r, "title") or {}).title or ""
+    local u = t:sub(8):lower()
+    if marks(t) and (u == "" or u:sub(1, 7) == "http://" or u:sub(1, 8) == "https://") then
+      method(r, "write", { data = r.url .. "\n" })
+    end
+  end,
+}
+
+local buf = ""
+local fifo = assert(rex.exec.start({ "cat", rex.args.fifo }, { detach = true, stdout = function(d)
+  buf = buf .. d
+  for line in buf:gmatch("([^\n]*)\n") do
+    for k, r in pairs(rex.json.decode(line)) do requests[k](r) end
   end
   buf = buf:match("[^\n]*$")
 end }))
@@ -167,7 +208,7 @@ end }))
 -- Events cover what moves a pane; this resync covers what they may miss, and ends the watcher when its server or
 -- RexWeb is gone.
 rex.every(30, function()
-  if not requests:running() or not rex.call("session.list") then rex.stop(1) end
+  if not fifo:running() or not rex.call("session.list") then rex.stop(1) end
   for c in pairs(forget) do cli[c] = nil end
   forget, left = left, {}
   for s in pairs(panes) do touch(s) end

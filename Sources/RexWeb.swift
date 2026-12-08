@@ -235,18 +235,14 @@ enum Rex {
     return p
   }
 
-  /// Run rex and return its output, or nil if it fails. A call given a `deadline` is stopped, and fails, once it has
-  /// run that many seconds, so a stalled server can't hold up the calls that wait on it.
+  /// Run rex and return its output, or nil if it fails.
   @discardableResult
-  static func run(_ args: [String], host: String? = nil, deadline: TimeInterval? = nil) -> Data? {
+  static func run(_ args: [String], host: String? = nil) -> Data? {
     let p = process(args, host: host)
     let out = Pipe()
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
     do { try p.run() } catch { log("rex failed: \(error)"); return nil }
-    if let deadline {
-      DispatchQueue.global().asyncAfter(deadline: .now() + deadline) { if p.isRunning { p.terminate() } }
-    }
     let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     return p.terminationStatus == 0 ? data : nil
@@ -254,12 +250,9 @@ enum Rex {
 
   static func json(_ o: Any) -> String { String(decoding: try! JSONSerialization.data(withJSONObject: o), as: UTF8.self) }
 
-  static func async(_ args: [String], host: String? = nil, deadline: TimeInterval? = nil) {
-    queue.async { run(args, host: host, deadline: deadline) }
+  static func async(_ args: [String], host: String? = nil) {
+    queue.async { run(args, host: host) }
   }
-
-  /// How long a write-back may take: longer on another host, whose server may be busy and far away.
-  static func deadline(_ host: String?) -> TimeInterval { host == nil ? 5 : 20 }
 
   /// The server's hosts, as the address of each one's first endpoint.
   static func hosts() -> [String]? {
@@ -286,18 +279,6 @@ enum Rex {
   /// The label RexWeb gives an adopted pane that follows its page title.
   static let titledPrefix = "rexweb · "
 
-  /// Write `rex.args.url` as a line to a pane, only while its title is still marked: the server checks it just before
-  /// the write, so a pane that has become a shell, as a Rex server restart leaves it, never gets a URL typed into it.
-  static let writeBackScript = """
-  local s, b = rex.args.session, rex.args.block
-  rex.session.attach{ session_id = s }
-  local t = (rex.call("block.method", { session_id = s, block_id = b, method = "title" }) or {}).title or ""
-  local u = t:sub(8):lower()
-  if t:sub(1, 7) ~= "rexweb " or not (u == "" or u:sub(1, 7) == "http://" or u:sub(1, 8) == "https://") then return false end
-  rex.call("block.method", { session_id = s, block_id = b, method = "write", args = { data = rex.args.url .. "\\n" } })
-  return true
-  """
-
   static var version: String?
   static func checkVersion() {
     queue.async {
@@ -309,29 +290,6 @@ enum Rex {
 
   struct Grid { let columns, rows, cellWidth, cellHeight: Double }
 
-  /// Ask each Mac Rex app attached to the session named by `rex.args.session` to perform `rex.args.action`.
-  static let performActionScript = """
-  rex.session.attach{ session_id = rex.args.session }
-  for _, c in ipairs(rex.call("session.list_clients", { session_id = rex.args.session }).clients or {}) do
-    local i = c.info or {}
-    if i.kind == "app" and i.platform == "macos" then
-      rex.call("client.perform", { client_id = c.client_id, action = rex.args.action })
-    end
-  end
-  """
-
-  static let labelQueue = DispatchQueue(label: "rexweb.label")
-  static var pendingLabels: [String: (String, String?, String)] = [:]
-  static let labelLock = NSLock()
-
-  static func setLabel(block: String, session: String, host: String?, _ label: String) {
-    labelLock.lock(); pendingLabels[block] = (session, host, label); labelLock.unlock()
-    labelQueue.async {
-      labelLock.lock(); let next = pendingLabels.removeValue(forKey: block); labelLock.unlock()
-      guard let (session, host, label) = next else { return }
-      run(["block", "rename", "-s", session, block, label], host: host)
-    }
-  }
 }
 
 final class OverlayWindow: NSWindow {
@@ -473,8 +431,7 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     attachWeb(web)
     window.onSidebarSwipe = { [weak self] in
       guard let self else { return }
-      Rex.async(["do", "-e", Rex.performActionScript, "--args",
-                 Rex.json(["session": self.session, "action": "client.sidebar.toggle"])], host: self.host)
+      self.request("perform", ["action": "client.sidebar.toggle"])
     }
     NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
       self?.layout()
@@ -482,7 +439,7 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
       guard let self else { return }
       self.lastActive = Date()
-      Rex.async(["focus", "-s", self.session, self.id], host: self.host)
+      self.request("focus")
     }
     updateChrome()
   }
@@ -598,8 +555,7 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
       let external = config.unrewrite(u.absoluteString)
       if external != r {
         reported = external
-        Rex.async(["do", "-e", Rex.writeBackScript, "--args",
-                   Rex.json(["session": session, "block": id, "url": external])], host: host, deadline: Rex.deadline(host))
+        request("writeback", ["url": external])
       }
     }
     guard let title = (web.title?.isEmpty == false ? web.title : web.url?.host), !title.isEmpty else { return }
@@ -610,11 +566,16 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
       // "rexweb · " and the title, which still claims it after RexWeb restarts; any other adopted pane keeps the
       // label its creator gave it.
       if reported == nil {
-        Rex.setLabel(block: id, session: session, host: host, label)
+        request("label", ["label": label])
       } else if retitles {
-        Rex.setLabel(block: id, session: session, host: host, Rex.titledPrefix + label)
+        request("label", ["label": Rex.titledPrefix + label])
       }
     }
+  }
+
+  /// Ask this panel's server, through its watcher, to change the pane: see `requests` in lua/watch.lua.
+  func request(_ kind: String, _ args: [String: Any] = [:]) {
+    App.shared.tracker.watchers[host ?? ""]?.send([kind: args.merging(["session": session, "block": id]) { a, _ in a }])
   }
 
   func info() -> [String: Any] {
@@ -948,14 +909,14 @@ enum ChromeCookies {
 struct RexWindow { let number: Int; let name: String; let bounds: CGRect }
 
 /// A server's watcher: lua/watch.lua, run with one connection to the server for as long as RexWeb follows it. It
-/// writes what RexWeb needs to know as JSON lines when events change it, and reads the panels RexWeb holds on the
-/// server from a FIFO of its own.
+/// writes what RexWeb needs to know as JSON lines when events change it, and reads RexWeb's requests, the panels it
+/// holds on the server and the changes it makes there, from a FIFO of its own.
 final class Watcher {
   let host: String?
   var process: Process?
   /// The running watcher's FIFO, held open for reading as well as writing, so opening it never waits and the
   /// watcher's reader sees no end of file until RexWeb closes it, when that watcher ends.
-  var panels: FileHandle?
+  var fifo: FileHandle?
   var stopped = false
 
   static let script = Bundle.main.url(forResource: "watch", withExtension: "lua")!.path
@@ -997,7 +958,7 @@ final class Watcher {
         try? fifoHandle.close()
         unlink(fifo)
         guard let self, !self.stopped else { return }
-        if self.panels === fifoHandle { self.panels = nil }
+        if self.fifo === fifoHandle { self.fifo = nil }
         // A host's watcher that ends within a minute, as one whose connection times out does, restarts after 30 s.
         let delay = host != nil && Date().timeIntervalSince(started) < 60 ? 30.0 : 2.0
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -1008,15 +969,20 @@ final class Watcher {
     }
     do { try p.run() } catch { log("watcher failed: \(error)"); try? fifoHandle.close(); unlink(fifo); return }
     process = p
-    panels = fifoHandle
+    self.fifo = fifoHandle
     sendPanels()
   }
 
-  /// Write the panels RexWeb holds on this server, each session's ID to its blocks' IDs.
+  /// Send the watcher a request: see `requests` in lua/watch.lua.
+  func send(_ request: [String: Any]) {
+    try? fifo?.write(contentsOf: Data((Rex.json(request) + "\n").utf8))
+  }
+
+  /// Tell the watcher the panels RexWeb holds on this server, each session's ID to its blocks' IDs.
   func sendPanels() {
     var panes: [String: [String]] = [:]
     for p in App.shared.panels.values where p.host == host { panes[p.session, default: []].append(p.id) }
-    try? panels?.write(contentsOf: Data((Rex.json(panes) + "\n").utf8))
+    send(["panels": panes])
   }
 
   func stop() {
@@ -1778,14 +1744,14 @@ final class App: NSObject, NSApplicationDelegate {
       case "=", "+": p.web.pageZoom = min(3, p.web.pageZoom + 0.1); return true
       case "-": p.web.pageZoom = max(0.3, p.web.pageZoom - 0.1); return true
       case "0": p.web.pageZoom = 1; return true
-      case "w": Rex.async(["block", "close", "-s", p.session, p.id], host: p.host); return true
+      case "w": p.request("close"); return true
       case "[", "]", "p", "b", "t", "1", "2", "3", "4", "5", "6", "7", "8", "9":
         forwardKeyToRex(p, keyCode: e.keyCode, flags: .maskCommand); return true
       default: break
       }
     }
     if m == [.command, .shift] {
-      if e.keyCode == 36 || e.keyCode == 76 { performRexAction(p, action: "pane.zoom", activate: false); return true }
+      if e.keyCode == 36 || e.keyCode == 76 { tracker.wake(); p.request("zoom"); return true }
       switch c {
       case "r": p.web.reloadFromOrigin(); return true
       case "b": openPane(beside: p, url: ""); return true
@@ -1825,18 +1791,15 @@ final class App: NSObject, NSApplicationDelegate {
     p.yieldFocusUntil = Date().addingTimeInterval(0.35)
     tracker.wake()
     activateRex()
-    if let dir { Rex.async(["focus", "-s", p.session, "-b", p.id, dir], host: p.host) }
+    if let dir { p.request("focus", ["direction": dir]) }
   }
 
-  func performRexAction(_ p: Panel, action: String, activate: Bool = true) {
-    if activate {
-      p.focusedInRex = true
-      p.yieldFocusUntil = Date().addingTimeInterval(0.35)
-      activateRex()
-    }
+  func performRexAction(_ p: Panel, action: String) {
+    p.focusedInRex = true
+    p.yieldFocusUntil = Date().addingTimeInterval(0.35)
+    activateRex()
     tracker.wake()
-    Rex.async(["do", "-e", Rex.performActionScript, "--args",
-               Rex.json(["session": p.session, "action": action])], host: p.host)
+    p.request("perform", ["action": action])
   }
 
   func forwardKeyToRex(_ p: Panel, keyCode: UInt16, flags: CGEventFlags) {
