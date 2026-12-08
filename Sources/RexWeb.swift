@@ -236,7 +236,7 @@ enum Rex {
   }
 
   /// Run rex and return its output, or nil if it fails. A call given a `deadline` is stopped, and fails, once it has
-  /// run that many seconds, so a stalled server can't hold up the refreshes and scans that wait on it.
+  /// run that many seconds, so a stalled server can't hold up the calls that wait on it.
   @discardableResult
   static func run(_ args: [String], host: String? = nil, deadline: TimeInterval? = nil) -> Data? {
     let p = process(args, host: host)
@@ -258,8 +258,7 @@ enum Rex {
     queue.async { run(args, host: host, deadline: deadline) }
   }
 
-  /// How long a refresh, scan, label check or write-back may take: longer on another host, whose server may be busy
-  /// and far away.
+  /// How long a write-back may take: longer on another host, whose server may be busy and far away.
   static func deadline(_ host: String?) -> TimeInterval { host == nil ? 5 : 20 }
 
   /// The server's hosts, as the address of each one's first endpoint.
@@ -271,11 +270,9 @@ enum Rex {
 
   /// A pane that holds a page by convention, such as one `rexweb-remote hold` keeps, is a terminal block whose title
   /// is "rexweb URL". Any program can set a title, so a pane counts only if its block label, which only rex calls can
-  /// set, also claims it: see `claims`.
+  /// set, also claims it: "rexweb" alone, or followed by a space and more. lua/watch.lua finds them.
   struct Mark {
-    let session, block, url: String
-    /// The block's label, once read.
-    var label = ""
+    let session, block, url, label: String
   }
 
   /// The URL in a marked title: an http or https address, or empty for a blank page.
@@ -286,22 +283,8 @@ enum Rex {
     return url
   }
 
-  /// Whether a block label claims its pane for RexWeb: "rexweb" alone, or followed by a space and more.
-  static func claims(label: String) -> Bool { label == "rexweb" || label.hasPrefix("rexweb ") }
-
   /// The label RexWeb gives an adopted pane that follows its page title.
   static let titledPrefix = "rexweb · "
-
-  /// The marked pane's label, if it is a terminal block whose label claims it.
-  static func label(_ m: Mark, host: String?) -> String? {
-    guard let data = run(["api", "call", "session.list_blocks", json(["session_id": m.session])], host: host,
-                         deadline: deadline(host)),
-          let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let b = (o["blocks"] as? [[String: Any]] ?? []).first(where: { $0["block_id"] as? String == m.block }),
-          b["creator_name"] as? String == "com.superlogical.terminal",
-          let label = b["label"] as? String, claims(label: label) else { return nil }
-    return label
-  }
 
   /// Write `rex.args.url` as a line to a pane, only while its title is still marked: the server checks it just before
   /// the write, so a pane that has become a shell, as a Rex server restart leaves it, never gets a URL typed into it.
@@ -315,79 +298,6 @@ enum Rex {
   return true
   """
 
-  /// The marked, labelled panes in every session, and the sessions that couldn't be read whole.
-  static let scanScript = """
-  local marks, failed = {}, {}
-  for _, s in ipairs(rex.call("session.list").sessions or {}) do
-    local id = s.session_id
-    local ok, blocks = pcall(function()
-      rex.session.attach{ session_id = id }
-      return (rex.call("session.list_blocks", { session_id = id }) or {}).blocks or {}
-    end)
-    if not ok then failed[#failed + 1] = id; blocks = {} end
-    for _, b in ipairs(blocks) do
-      local l = b.label or ""
-      if b.creator_name == "com.superlogical.terminal" and (l == "rexweb" or l:sub(1, 7) == "rexweb ") then
-        local ok, r = pcall(rex.call, "block.method", { session_id = id, block_id = b.block_id, method = "title" })
-        local t = ok and (r or {}).title or ""
-        if not ok then failed[#failed + 1] = id
-        elseif t:sub(1, 7) == "rexweb " then marks[#marks + 1] = { session = id, block = b.block_id, title = t, label = l } end
-      end
-    end
-  end
-  return { marks = marks, failed = failed }
-  """
-
-  /// Every marked, labelled pane on `host`, found in one rex process, and the sessions the scan couldn't read whole,
-  /// whose panes it may have missed; or nil if the scan failed.
-  static func scan(host: String?) -> (marks: [Mark], failed: Set<String>)? {
-    // A JSON list is a result, and so is an empty object, which is how Lua writes an empty list.
-    func list(_ v: Any?) -> [Any]? { v as? [Any] ?? ((v as? [String: Any])?.isEmpty == true ? [] : nil) }
-    guard let data = run(["do", "-e", scanScript, "--json"], host: host, deadline: deadline(host)),
-          let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let found = list(o["marks"]), let failed = list(o["failed"]) else { return nil }
-    let marks: [Mark] = found.compactMap { any in
-      guard let m = any as? [String: Any], let s = m["session"] as? String, let b = m["block"] as? String,
-            let url = mark(title: m["title"] as? String ?? "") else { return nil }
-      return Mark(session: s, block: b, url: url, label: m["label"] as? String ?? "")
-    }
-    return (marks, Set(failed.compactMap { $0 as? String }))
-  }
-
-  /// Read one line of `rex events --json`: the session whose layout it may change, and, if it is a title change, the
-  /// mark when the new title is marked, or else the block whose title isn't. `cli` collects the CLI clients that have
-  /// joined, as every rex call RexWeb makes does; any other client connecting to a session or leaving it, such as the
-  /// Rex app, can change which of its panes show.
-  static func event(_ line: Data, cli: inout Set<String>) -> (session: String?, mark: Mark?, unmarked: String?) {
-    guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return (nil, nil, nil) }
-    let p = o["payload"] as? [String: Any] ?? [:]
-    switch o["type"] as? String {
-    case "client_joined":
-      let c = p["client"] as? [String: Any]
-      if (c?["info"] as? [String: Any])?["kind"] as? String == "cli", let id = c?["client_id"] as? String { cli.insert(id) }
-    case "client_left":
-      if let id = p["client_id"] as? String { cli.remove(id) }
-    case "session_destroyed":
-      return (p["session_id"] as? String, nil, nil)
-    case "session_event":
-      guard let s = p["session_id"] as? String, let e = p["event"] as? [String: Any] else { break }
-      let ep = e["payload"] as? [String: Any] ?? [:]
-      switch e["type"] as? String {
-      case "session_view_changed", "active_window_changed", "block_closed", "window_closed":
-        return (s, nil, nil)
-      case "client_connected", "client_disconnected":
-        if !cli.contains(ep["client_id"] as? String ?? "") { return (s, nil, nil) }
-      case "block_event":
-        guard ep["name"] as? String == "title_changed", let b = ep["block_id"] as? String else { break }
-        guard let url = mark(title: (ep["payload"] as? [String: Any])?["title"] as? String ?? "") else { return (nil, nil, b) }
-        return (nil, Mark(session: s, block: b, url: url), nil)
-      default: break
-      }
-    default: break
-    }
-    return (nil, nil, nil)
-  }
-
   static var version: String?
   static func checkVersion() {
     queue.async {
@@ -398,53 +308,6 @@ enum Rex {
   }
 
   struct Grid { let columns, rows, cellWidth, cellHeight: Double }
-
-  /// For each session in `rex.args.panes`, its view and the size of each of its blocks listed there. A session or
-  /// block that is gone is left out.
-  static let readScript = """
-  local out = {}
-  for s, blocks in pairs(rex.args.panes) do
-    local r = { sizes = {} }
-    if pcall(rex.session.attach, { session_id = s }) then
-      local ok, v = pcall(rex.call, "session.view", { session_id = s })
-      if ok then r.view = v end
-      for _, b in ipairs(blocks) do
-        local ok, z = pcall(rex.call, "block.method", { session_id = s, block_id = b, method = "size" })
-        if ok then r.sizes[b] = z end
-      end
-    end
-    out[s] = r
-  end
-  return out
-  """
-
-  struct Readout {
-    var views: [String: [String: Any]] = [:]
-    /// Whether a Rex app is showing each pane, and its terminal grid when the size gives one.
-    var shown: [String: Bool] = [:]
-    var grids: [String: Grid] = [:]
-  }
-
-  /// The views of the sessions in `panes`, a session's ID to its blocks' IDs, and the sizes of those blocks, read
-  /// from `host`'s server in one rex process.
-  static func read(_ panes: [String: [String]], host: String?) -> Readout {
-    var r = Readout()
-    guard let data = run(["do", "-e", readScript, "--args", json(["panes": panes]), "--json"], host: host,
-                         deadline: deadline(host)),
-          let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return r }
-    for case let (session, e as [String: Any]) in o {
-      if let v = e["view"] as? [String: Any] { r.views[session] = v }
-      for case let (block, z as [String: Any]) in e["sizes"] as? [String: Any] ?? [:] {
-        // Lua writes an empty list as {}, so only a list is a nonempty one.
-        r.shown[block] = (z["desired"] as? [Any])?.isEmpty == false
-        func n(_ k: String) -> Double? { (z[k] as? NSNumber)?.doubleValue }
-        if let c = n("columns"), let h = n("rows"), let cw = n("cell_width_px"), let ch = n("cell_height_px") {
-          r.grids[block] = Grid(columns: c, rows: h, cellWidth: cw, cellHeight: ch)
-        }
-      }
-    }
-    return r
-  }
 
   /// Ask each Mac Rex app attached to the session named by `rex.args.session` to perform `rex.args.action`.
   static let performActionScript = """
@@ -1084,6 +947,84 @@ enum ChromeCookies {
 
 struct RexWindow { let number: Int; let name: String; let bounds: CGRect }
 
+/// A server's watcher: lua/watch.lua, run with one connection to the server for as long as RexWeb follows it. It
+/// writes what RexWeb needs to know as JSON lines when events change it, and reads the panels RexWeb holds on the
+/// server from a FIFO of its own.
+final class Watcher {
+  let host: String?
+  var process: Process?
+  /// The running watcher's FIFO, held open for reading as well as writing, so opening it never waits and the
+  /// watcher's reader sees no end of file until RexWeb closes it, when that watcher ends.
+  var panels: FileHandle?
+  var stopped = false
+
+  static let script = Bundle.main.url(forResource: "watch", withExtension: "lua")!.path
+
+  init(host: String?) {
+    self.host = host
+    start()
+  }
+
+  func start() {
+    let fifo = NSTemporaryDirectory() + "rexweb-watch-\(UUID().uuidString).fifo"
+    mkfifo(fifo, 0o600)
+    let fifoHandle = FileHandle(fileDescriptor: open(fifo, O_RDWR), closeOnDealloc: true)
+    let p = Rex.process(["do", Watcher.script, "--all", "--args", Rex.json(["fifo": fifo])], host: host)
+    let out = Pipe(), err = Pipe()
+    p.standardOutput = out
+    p.standardError = err
+    var buf = Data()
+    let host = host
+    out.fileHandleForReading.readabilityHandler = { h in
+      let d = h.availableData
+      if d.isEmpty { h.readabilityHandler = nil; return }
+      buf.append(d)
+      var lines: [[String: Any]] = []
+      while let nl = buf.firstIndex(of: 10) {
+        if let o = try? JSONSerialization.jsonObject(with: buf[buf.startIndex..<nl]) as? [String: Any] { lines.append(o) }
+        buf = Data(buf[(nl + 1)...])
+      }
+      DispatchQueue.main.async { lines.forEach { App.shared.tracker.apply($0, host: host) } }
+    }
+    err.fileHandleForReading.readabilityHandler = { h in
+      let d = h.availableData
+      if d.isEmpty { h.readabilityHandler = nil; return }
+      log("watcher\(host.map { " on \($0)" } ?? ""): " + String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    let started = Date()
+    p.terminationHandler = { [weak self] _ in
+      DispatchQueue.main.async {
+        try? fifoHandle.close()
+        unlink(fifo)
+        guard let self, !self.stopped else { return }
+        if self.panels === fifoHandle { self.panels = nil }
+        // A host's watcher that ends within a minute, as one whose connection times out does, restarts after 30 s.
+        let delay = host != nil && Date().timeIntervalSince(started) < 60 ? 30.0 : 2.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+          guard let self, !self.stopped else { return }
+          self.start()
+        }
+      }
+    }
+    do { try p.run() } catch { log("watcher failed: \(error)"); try? fifoHandle.close(); unlink(fifo); return }
+    process = p
+    panels = fifoHandle
+    sendPanels()
+  }
+
+  /// Write the panels RexWeb holds on this server, each session's ID to its blocks' IDs.
+  func sendPanels() {
+    var panes: [String: [String]] = [:]
+    for p in App.shared.panels.values where p.host == host { panes[p.session, default: []].append(p.id) }
+    try? panels?.write(contentsOf: Data((Rex.json(panes) + "\n").utf8))
+  }
+
+  func stop() {
+    stopped = true
+    process?.terminate()
+  }
+}
+
 final class Tracker {
   var views: [String: [String: Any]] = [:]
   var displayed: [String: Bool] = [:]
@@ -1095,19 +1036,8 @@ final class Tracker {
   var settingsFrame: CGRect?
   var pendingPair: (Int, String)?
   var focusedSession: String?
-  /// Servers with a refresh running, and those to refresh again when it ends, keyed as `streams` is.
-  var refreshing = Set<String>()
-  var dirty = Set<String>()
-  /// One `rex events` stream per server: "" for the local server, else a host's address.
-  var streams: [String: Process] = [:]
-  /// Servers with a scan running, and those to scan again when it ends, keyed as `streams` is.
-  var scanning = Set<String>()
-  var rescan = Set<String>()
-  /// Per server, the blocks whose latest title event since its stream started was unmarked. A scan or label check
-  /// that finishes later may have read the old title, so it doesn't adopt them.
-  var unmarked: [String: Set<String>] = [:]
-  /// Blocks whose label is being checked, so a terminal that keeps printing marked titles runs one check at a time.
-  var checking = Set<String>()
+  /// One watcher per server: "" for the local server, else a host's address.
+  var watchers: [String: Watcher] = [:]
   var hosts = Set<String>()
   var insets = RexChrome.read()
   var insetsRead = Date.distantPast
@@ -1169,157 +1099,71 @@ final class Tracker {
     }
     NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
                                            queue: .main) { [weak self] _ in self?.wake() }
-    Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refreshAll() }
     Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { _ in
       for p in App.shared.panels.values where p.visible { p.probeRenderHealth() }
     }
     Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.syncHosts() }
-    startEvents(nil)
+    watchers[""] = Watcher(host: nil)
     syncHosts()
   }
 
-  /// Follow every host in the local server's host list, and stop following hosts that left it.
+  /// Watch every host in the local server's host list, and stop watching hosts that left it.
   func syncHosts() {
     Rex.queue.async {
       guard let list = Rex.hosts() else { return }
       DispatchQueue.main.async {
         let now = Set(list)
-        for h in self.hosts.subtracting(now) { self.streams.removeValue(forKey: h)?.terminate() }
-        let added = now.subtracting(self.hosts)
+        for h in self.hosts.subtracting(now) { self.watchers.removeValue(forKey: h)?.stop() }
+        for h in now.subtracting(self.hosts) { self.watchers[h] = Watcher(host: h) }
         self.hosts = now
-        added.forEach { self.startEvents($0) }
       }
     }
   }
 
-  /// Stream a server's events, the local server's and each host's alike: a layout change refreshes the server's
-  /// panels, and rescans the local server, a marked, labelled pane becomes a panel, and an adopted pane whose title
-  /// loses its mark loses its panel. Each time a stream starts, a scan adopts the marked panes already there and closes
-  /// the panels of panes that lost their mark meanwhile, as a Rex server restart leaves them.
-  func startEvents(_ host: String?) {
-    let p = Rex.process(["events", "--all", "--json"], host: host)
-    let out = Pipe()
-    p.standardOutput = out
-    p.standardError = FileHandle.nullDevice
-    var buf = Data(), cli = Set<String>()
-    out.fileHandleForReading.readabilityHandler = { [weak self] h in
-      let d = h.availableData
-      if d.isEmpty { h.readabilityHandler = nil; return }
-      buf.append(d)
-      var marks: [Rex.Mark] = [], unmarked: [String] = [], sessions = Set<String>()
-      while let nl = buf.firstIndex(of: 10) {
-        let e = Rex.event(buf[buf.startIndex..<nl], cli: &cli)
-        if let s = e.session { sessions.insert(s) }
-        if let m = e.mark { marks.append(m) }
-        if let b = e.unmarked { unmarked.append(b) }
-        buf = Data(buf[(nl + 1)...])
-      }
-      DispatchQueue.main.async {
-        guard let self else { return }
-        for b in unmarked {
-          self.unmarked[host ?? "", default: []].insert(b)
-          if let p = App.shared.panels[b], p.host == host, p.reported != nil { App.shared.closePanel(b) }
-        }
-        for m in marks {
-          self.unmarked[host ?? ""]?.remove(m.block)
-          guard App.shared.panels[m.block] == nil, self.checking.insert(m.block).inserted else { continue }
-          Rex.queue.async {
-            let label = Rex.label(m, host: host)
-            DispatchQueue.main.async {
-              self.checking.remove(m.block)
-              guard let label, self.unmarked[host ?? ""]?.contains(m.block) != true else { return }
-              var m = m
-              m.label = label
-              App.shared.adopt(m, host: host)
-            }
-          }
-        }
-        if !sessions.isEmpty && host == nil { self.scan(host) }
-        if App.shared.panels.values.contains(where: { $0.host == host && sessions.contains($0.session) }) { self.refresh(host) }
-      }
-    }
-    let started = Date()
-    p.terminationHandler = { [weak self] _ in
-      // A host's stream that ends within a minute, as a connection that times out does, retries after 30 s.
-      let delay = host != nil && Date().timeIntervalSince(started) < 60 ? 30.0 : 2.0
-      DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-        guard let self, host.map(self.hosts.contains) ?? true else { return }
-        self.startEvents(host)
-      }
-    }
-    do { try p.run() } catch { log("events failed: \(error)"); return }
-    streams[host ?? ""] = p
-    unmarked[host ?? ""] = nil
-    scan(host)
+  /// Tell `host`'s watcher which panels RexWeb holds there.
+  func panelsChanged(_ host: String?) {
+    watchers[host ?? ""]?.sendPanels()
   }
 
-  /// Adopt the marked, labelled panes on `host`'s server, and close the adopted panels there whose panes the scan
-  /// no longer finds, unless it couldn't read their session. A panel closed and adopted again while the scan ran is
-  /// newer than the scan, so it stays. One scan runs per server at a time; one asked for meanwhile runs when it ends.
-  func scan(_ host: String?) {
-    let key = host ?? ""
-    if scanning.contains(key) { rescan.insert(key); return }
-    scanning.insert(key)
-    let before = App.shared.panels.values.filter { $0.host == host && $0.reported != nil }
-    Rex.queue.async {
-      let result = Rex.scan(host: host)
-      DispatchQueue.main.async {
-        self.scanning.remove(key)
-        if let (marks, failed) = result {
-          let found = Set(marks.map(\.block))
-          for p in before where !found.contains(p.id) && !failed.contains(p.session) && App.shared.panels[p.id] === p {
-            App.shared.closePanel(p.id)
-          }
-          marks.filter { self.unmarked[key]?.contains($0.block) != true }.forEach { App.shared.adopt($0, host: host) }
-        }
-        if self.rescan.remove(key) != nil { self.scan(host) }
-      }
+  /// Apply one line from a watcher on `host`'s server: see lua/watch.lua.
+  func apply(_ o: [String: Any], host: String?) {
+    let app = App.shared
+    func closeAdopted(_ b: String) {
+      if let p = app.panels[b], p.host == host, p.reported != nil { app.closePanel(b) }
     }
-  }
-
-  func refreshAll() {
-    Set(App.shared.panels.values.map(\.host)).forEach(refresh)
-  }
-
-  /// Read the views and pane sizes of `host`'s panels, in one rex process for the whole server. One refresh runs per
-  /// server at a time; one asked for meanwhile runs when it ends.
-  func refresh(_ host: String?) {
-    let key = host ?? ""
-    if refreshing.contains(key) { dirty.insert(key); return }
-    var panes: [String: [String]] = [:]
-    for p in App.shared.panels.values where p.host == host { panes[p.session, default: []].append(p.id) }
-    if panes.isEmpty { return }
-    refreshing.insert(key)
-    Rex.queue.async {
-      let r = Rex.read(panes, host: host)
-      DispatchQueue.main.async {
-        self.refreshing.remove(key)
-        let (views, displayed) = (self.views as NSDictionary, self.displayed)
-        self.displayed.merge(r.shown) { $1 }
-        self.grids.merge(r.grids) { $1 }
-        for (session, v) in r.views { self.views[session] = v; self.reconcile(session, panes[session] ?? []) }
-        if self.displayed != displayed || self.views as NSDictionary != views { self.wake() }
-        if self.dirty.remove(key) != nil { self.refresh(host) }
-      }
+    func mark(_ any: Any?) -> Rex.Mark? {
+      guard let m = any as? [String: Any], let s = m["session"] as? String, let b = m["block"] as? String,
+            let url = Rex.mark(title: m["title"] as? String ?? "") else { return nil }
+      return Rex.Mark(session: s, block: b, url: url, label: m["label"] as? String ?? "")
     }
-  }
-
-  /// Close the panels among `asked`, the ones a refresh read the view for, whose blocks the view no longer has. A
-  /// panel added while the refresh ran may be newer than the view, so it waits for the next one.
-  func reconcile(_ session: String, _ asked: [String]) {
-    guard let v = views[session] else { return }
-    let ids = Set(Tracker.allBlockIDs(v))
-    asked.filter { !ids.contains($0) }.forEach(App.shared.closePanel)
-  }
-
-  static func allBlockIDs(_ v: [String: Any]) -> [String] {
-    var out: [String] = []
-    for w in v["windows"] as? [[String: Any]] ?? [] {
-      for l in w["layers"] as? [[String: Any]] ?? [] {
-        for b in l["blocks"] as? [[String: Any]] ?? [] { if let id = b["block_id"] as? String { out.append(id) } }
+    if let sync = o["sync"] as? [String: Any] {
+      // Lua writes an empty list as {}, as it does every list below.
+      let marks = (sync["marks"] as? [Any] ?? []).compactMap(mark)
+      let failed = Set(sync["failed"] as? [String] ?? [])
+      let found = Set(marks.map(\.block))
+      for p in app.panels.values where p.host == host && p.reported != nil && !found.contains(p.id) && !failed.contains(p.session) {
+        app.closePanel(p.id)
       }
+      marks.forEach { app.adopt($0, host: host) }
+    } else if let m = mark(o["mark"]) {
+      app.adopt(m, host: host)
+    } else if let b = o["unmark"] as? String {
+      closeAdopted(b)
+    } else if let s = o["session"] as? String {
+      for b in o["gone"] as? [String] ?? [] where app.panels[b]?.host == host { app.closePanel(b) }
+      if let v = o["view"] as? [String: Any], views[s] as NSDictionary? != v as NSDictionary {
+        views[s] = v
+        wake()
+      }
+    } else if let b = o["block"] as? String, let z = o["size"] as? [String: Any] {
+      // Whether a Rex app is showing the pane: some client has asked for a size for it.
+      let shown = (z["desired"] as? [Any])?.isEmpty == false
+      func n(_ k: String) -> Double? { (z[k] as? NSNumber)?.doubleValue }
+      if let c = n("columns"), let r = n("rows"), let cw = n("cell_width_px"), let ch = n("cell_height_px") {
+        grids[b] = Rex.Grid(columns: c, rows: r, cellWidth: cw, cellHeight: ch)
+      }
+      if displayed[b] != shown { displayed[b] = shown; wake() }
     }
-    return out
   }
 
   /// Whether a non-empty Rex window title belongs to a non-session window such as Settings or an updater.
@@ -2036,6 +1880,7 @@ final class App: NSObject, NSApplicationDelegate {
   func closePanel(_ id: String) {
     guard let p = panels.removeValue(forKey: id) else { return }
     p.close()
+    tracker.panelsChanged(p.host)
   }
 
   /// Open a browser pane beside `p`: a local one registers itself through `rexweb-pane`, and one on another host runs
@@ -2055,7 +1900,7 @@ final class App: NSObject, NSApplicationDelegate {
     p.reported = reported
     p.retitles = retitles
     panels[id] = p
-    tracker.refresh(host)
+    tracker.panelsChanged(host)
     tracker.wake()
     if !url.isEmpty { p.load(url) }
     log("pane \(id.suffix(6)) registered\(host.map { " on \($0)" } ?? "")")
