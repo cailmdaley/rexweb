@@ -429,9 +429,9 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
 
     root.addSubview(bar)
     attachWeb(web)
-    window.onSidebarSwipe = { [weak self] in
-      guard let self else { return }
-      self.request("perform", ["action": "client.sidebar.toggle"])
+    window.onSidebarSwipe = {
+      App.shared.tracker.wake()
+      App.shared.tracker.perform("client.sidebar.toggle")
     }
     NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
       self?.layout()
@@ -1039,6 +1039,12 @@ final class Tracker {
 
   static func isRex(_ app: NSRunningApplication?) -> Bool { app?.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true }
 
+  /// Ask the Rex app to perform one of its own actions, such as `client.sidebar.toggle`, through the local server: the
+  /// app is a client of it too and acts in its focused window, so no request waits on a remote server.
+  func perform(_ action: String) {
+    watchers[""]?.send(["perform": ["action": action]])
+  }
+
   /// Run `tick` every frame for the next `seconds`, after anything that can move a Rex window or a pane on it.
   func wake(_ seconds: TimeInterval = 1) {
     hotUntil = max(hotUntil, Date().addingTimeInterval(seconds))
@@ -1070,6 +1076,11 @@ final class Tracker {
     // Window moves and resizes start with the mouse; other changes in what's on screen come with these
     // notifications. The idle tick catches the rest, such as a window moved from the keyboard.
     NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] _ in self?.wake() }
+    // A sideways trackpad swipe over Rex may show or hide its sidebar, which moves every pane beside it.
+    NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
+      guard let self, self.rexActive, !e.phase.isDisjoint(with: [.began, .ended]) || e.momentumPhase == .ended else { return }
+      self.wake()
+    }
     let ws = NSWorkspace.shared.notificationCenter
     for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
                  NSWorkspace.didUnhideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
@@ -1286,9 +1297,10 @@ final class Tracker {
     let active = panels.contains { displayed[$0.id] == true || $0.visible }
     if !active && !rexActive { return }
     let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    // Rex's chrome is read every tick, a few microseconds: a sidebar shown or hidden moves the panels on the next frame.
+    insets = RexChrome.read()
     if now.timeIntervalSince(insetsRead) >= 0.2 {
       insetsRead = now
-      insets = RexChrome.read()
       settingsFrame = RexChrome.settingsFrame(primaryHeight: primaryHeight)
     }
     let (rawRexWins, rawOverlays, allRex, order, namesReadable) = Tracker.rexWindows()
@@ -1814,7 +1826,7 @@ final class App: NSObject, NSApplicationDelegate {
     p.yieldFocusUntil = Date().addingTimeInterval(0.35)
     activateRex()
     tracker.wake()
-    p.request("perform", ["action": action])
+    tracker.perform(action)
   }
 
   func forwardKeyToRex(_ p: Panel, keyCode: UInt16, flags: CGEventFlags) {

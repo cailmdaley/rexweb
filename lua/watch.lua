@@ -176,10 +176,9 @@ local requests = {
     rex.call("session.focus_block", { session_id = r.session, block_id = r.block })
     if r.direction then rex.call("session.focus_direction", { session_id = r.session, direction = r.direction }) end
   end,
-  -- Ask each Mac Rex app attached to the session to perform `action`.
+  -- Ask each Mac Rex app connected to this server to perform `action` in its focused window.
   perform = function(r)
-    attach(r.session)
-    for _, c in ipairs((rex.call("session.list_clients", { session_id = r.session }) or {}).clients or {}) do
+    for _, c in ipairs((rex.call("client.list") or {}).clients or {}) do
       local i = c.info or {}
       if i.kind == "app" and i.platform == "macos" then
         rex.call("client.perform", { client_id = c.client_id, action = r.action })
